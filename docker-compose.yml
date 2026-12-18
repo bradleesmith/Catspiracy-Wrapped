@@ -1,0 +1,15 @@
+services:
+  clan-wrapped:
+    image: python:3.13-slim
+    container_name: clan-wrapped
+    working_dir: /app
+    command: python -u receiver.py
+    volumes:
+      - ./:/app
+    environment:
+      - CLAN_NAME=catspiracy
+      - DATA_DIR=/app/data
+      - TZ=UTC
+    ports:
+      - "127.0.0.1:8787:8787"   # only reachable from the server itself; Cloudflare Tunnel exposes it
+    restart: unless-stopped
