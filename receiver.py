@@ -17,7 +17,7 @@ import os
 import re
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -26,6 +26,10 @@ PORT = int(os.environ.get("PORT", "8787"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", Path(__file__).with_name("data")))
 KEYS_PATH = Path(os.environ.get("KEYS_PATH", Path(__file__).with_name("keys.json")))
 MAX_BODY = 1_000_000          # the plugin sends at most 30 messages at a time
+# Several members send the same message, and each client gives it a different
+# id. A message from the same sender with the same text in the same chat that
+# arrived within this many seconds is treated as a copy and not saved again.
+DUPLICATE_SECONDS = 10
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "clan_chat.db"
@@ -56,12 +60,13 @@ def init_db():
             UNIQUE (msg_id, sender, message)
         )
     """)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_dupe ON messages (sender, message, received_at)")
     con.commit()
     return con
 
 
 CON = init_db()
-STATS = {"received": 0, "saved": 0, "guest_dropped": 0, "bad_auth": 0}
+STATS = {"received": 0, "saved": 0, "duplicates": 0, "guest_dropped": 0, "bad_auth": 0}
 
 
 def load_keys():
@@ -98,14 +103,23 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._reply(400, "expected a JSON list")
 
-        now = datetime.now(timezone.utc).isoformat()
-        saved = guest = 0
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        cutoff = (now_dt - timedelta(seconds=DUPLICATE_SECONDS)).isoformat()
+        saved = guest = dupes = 0
         with LOCK:
             for e in entries:
                 if not isinstance(e, dict):
                     continue
                 if CLAN_NAME and key(e.get("chatName")) != key(CLAN_NAME):
                     guest += 1
+                    continue
+                if CON.execute(
+                    "SELECT 1 FROM messages WHERE sender = ? AND message = ? AND chat_name = ? "
+                    "AND received_at >= ? LIMIT 1",
+                    (e.get("sender"), e.get("message"), e.get("chatName"), cutoff),
+                ).fetchone():
+                    dupes += 1
                     continue
                 cur = CON.execute(
                     "INSERT OR IGNORE INTO messages (msg_id, timestamp, chat_type, chat_name, "
@@ -118,6 +132,7 @@ class Handler(BaseHTTPRequestHandler):
         STATS["received"] += len(entries)
         STATS["saved"] += saved
         STATS["guest_dropped"] += guest
+        STATS["duplicates"] += dupes
         self._reply(200, "ok")
 
     def _status_allowed(self):
